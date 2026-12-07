@@ -36,6 +36,8 @@ type dialogMetadataPage struct {
 	Unsupported int
 }
 
+const dialogMetadataProof = "typed_dialogs_v1"
+
 func fetchDialogMetadataPage(ctx context.Context, api *tg.Client, folder, limit int, cursor *dialogPageCursor) (dialogMetadataPage, error) {
 	if (folder != 0 && folder != 1) || limit < 1 || limit > 100 {
 		return dialogMetadataPage{}, fmt.Errorf("invalid dialog folder or page size")
@@ -62,8 +64,12 @@ func fetchDialogMetadataPage(ctx context.Context, api *tg.Client, folder, limit 
 		rows, messages, terminal = result.Dialogs, result.Messages, true
 		entities = peer.EntitiesFromResult(result)
 	case *tg.MessagesDialogsSlice:
+		if len(result.Dialogs) == 0 {
+			// A slice does not establish exhaustion. In particular its count can
+			// refer to rows the current bounded walk never saw.
+			return dialogMetadataPage{Partial: "terminal_unconfirmed"}, nil
+		}
 		rows, messages = result.Dialogs, result.Messages
-		terminal = len(rows) == 0
 		entities = peer.EntitiesFromResult(result)
 	default:
 		return dialogMetadataPage{Partial: "unexpected_reply"}, nil
@@ -71,12 +77,18 @@ func fetchDialogMetadataPage(ctx context.Context, api *tg.Client, folder, limit 
 
 	out := dialogMetadataPage{}
 	var last *tg.Dialog
+	archiveMarker := false
 	for _, row := range rows {
-		if marker, ok := row.(*tg.DialogFolder); ok && folder == 0 && marker.Folder.ID == 1 {
+		if marker, ok := row.(*tg.DialogFolder); ok {
+			if folder == 0 && marker.Folder.ID == 1 && !archiveMarker {
+				archiveMarker = true
+				continue
+			}
+			out.Unsupported++
 			continue
 		}
 		dialog, ok := row.(*tg.Dialog)
-		if !ok {
+		if !ok || !dialogInFolder(dialog, folder) {
 			out.Unsupported++
 			continue
 		}
@@ -90,6 +102,10 @@ func fetchDialogMetadataPage(ctx context.Context, api *tg.Client, folder, limit 
 			out.Unsupported++
 			continue
 		}
+		if cursor != nil && sameDialogOffset(entities.OffsetPeer(dialog.Peer), cursor.peer) {
+			out.Partial = "cursor_not_advanced"
+			continue
+		}
 		out.Dialogs = append(out.Dialogs, key)
 	}
 	if out.Unsupported != 0 {
@@ -97,6 +113,9 @@ func fetchDialogMetadataPage(ctx context.Context, api *tg.Client, folder, limit 
 	}
 	if terminal {
 		out.End = out.Partial == ""
+		return out, nil
+	}
+	if out.Partial != "" {
 		return out, nil
 	}
 	if last == nil {
@@ -129,6 +148,11 @@ func fetchDialogMetadataPage(ctx context.Context, api *tg.Client, folder, limit 
 	return out, nil
 }
 
+func dialogInFolder(dialog *tg.Dialog, folder int) bool {
+	reported, present := dialog.GetFolderID()
+	return !present || reported == folder
+}
+
 func sameDialogOffset(a, b tg.InputPeerClass) bool {
 	var first, second dialogs.DialogKey
 	return first.FromInputPeer(a) == nil && second.FromInputPeer(b) == nil && first == second
@@ -149,6 +173,7 @@ func metadataPeer(p tg.PeerClass) (dialogMetadata, bool) {
 
 type dialogMetadataScan struct {
 	Dialogs     []dialogMetadata `json:"dialogs"`
+	Proof       string           `json:"proof"`
 	Status      string           `json:"status"`
 	Reason      string           `json:"reason,omitempty"`
 	Unsupported int              `json:"unsupported"`
@@ -226,7 +251,7 @@ func encodeDialogResume(account string, folder int, cursor *dialogPageCursor) st
 }
 
 func scanDialogMetadata(ctx context.Context, api *tg.Client, folder int, account string, resume *dialogResume) dialogMetadataScan {
-	out := dialogMetadataScan{Dialogs: []dialogMetadata{}, Status: "partial"}
+	out := dialogMetadataScan{Dialogs: []dialogMetadata{}, Proof: dialogMetadataProof, Status: "partial"}
 	var cursor *dialogPageCursor
 	seen := map[dialogMetadata]bool{}
 	visited := map[dialogCursorKey]bool{}
@@ -241,19 +266,26 @@ func scanDialogMetadata(ctx context.Context, api *tg.Client, folder int, account
 	if resume != nil {
 		cursor, _ = resume.offset()
 	}
+	initial := cursor
 	if resume == nil {
 		pinned, err := api.MessagesGetPinnedDialogs(ctx, folder)
 		if err != nil {
 			out.Reason = dialogScanFailure(ctx, err)
 			return out
 		}
+		archiveMarker := false
 		for _, row := range pinned.Dialogs {
-			if marker, ok := row.(*tg.DialogFolder); ok && folder == 0 && marker.Folder.ID == 1 {
-				continue
+			if marker, ok := row.(*tg.DialogFolder); ok {
+				if folder == 0 && marker.Folder.ID == 1 && !archiveMarker {
+					archiveMarker = true
+					continue
+				}
 			}
-			if dialog, ok := row.(*tg.Dialog); ok {
+			if dialog, ok := row.(*tg.Dialog); ok && dialogInFolder(dialog, folder) {
 				if key, ok := metadataPeer(dialog.Peer); ok {
-					if !seen[key] {
+					if seen[key] {
+						out.Reason = "dialog_overlap"
+					} else {
 						add(key)
 					}
 					continue
@@ -266,8 +298,13 @@ func scanDialogMetadata(ctx context.Context, api *tg.Client, folder int, account
 	pause := func(reason string) dialogMetadataScan {
 		if out.Reason == "" {
 			out.Reason = reason
+			next := encodeDialogResume(account, folder, cursor)
+			if resume != nil && next == encodeDialogResume(account, folder, initial) {
+				out.Reason = "cursor_not_advanced"
+			} else {
+				out.Next = next
+			}
 		}
-		out.Next = encodeDialogResume(account, folder, cursor)
 		return out
 	}
 	for ctx.Err() == nil {
