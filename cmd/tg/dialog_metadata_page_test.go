@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/tg"
 )
 
@@ -20,7 +22,7 @@ func TestDialogMetadataPageArchiveProgress(t *testing.T) {
 			if req.OffsetDate != 100 || !sameDialogOffset(req.OffsetPeer, &tg.InputPeerUser{UserID: 42}) {
 				t.Fatalf("unexpected cursor: %v", req)
 			}
-			return &tg.MessagesDialogsSlice{}, nil
+			return &tg.MessagesDialogs{}, nil
 		}
 		return &tg.MessagesDialogsSlice{
 			Dialogs:  []tg.DialogClass{&tg.Dialog{Peer: target, TopMessage: 7}},
@@ -35,6 +37,45 @@ func TestDialogMetadataPageArchiveProgress(t *testing.T) {
 	end, err := fetchDialogMetadataPage(context.Background(), api, 1, 10, first.Next)
 	if err != nil || !end.End || end.Next != nil || end.Partial != "" {
 		t.Fatalf("last page: %+v, %v", end, err)
+	}
+}
+
+func TestDialogMetadataEmptySliceCannotProveEitherFolder(t *testing.T) {
+	api := newFuncAPI(t, func(request bin.Encoder) (bin.Encoder, error) {
+		if _, ok := request.(*tg.MessagesGetPinnedDialogsRequest); ok {
+			return &tg.MessagesPeerDialogs{}, nil
+		}
+		return &tg.MessagesDialogsSlice{Count: 367}, nil
+	})
+	for _, folder := range []int{0, 1} {
+		result := scanDialogMetadata(context.Background(), api, peers.Options{}.Build(api), folder, "fixture", nil)
+		if result.Proof != dialogMetadataProof || result.Status != "partial" ||
+			result.Reason != "terminal_unconfirmed" || result.Next != "" {
+			t.Fatalf("folder %d: %+v", folder, result)
+		}
+	}
+}
+
+func TestDialogMetadataResumeRejectsUnchangedTimeBudget(t *testing.T) {
+	api := newFuncAPI(t, func(bin.Encoder) (bin.Encoder, error) {
+		return nil, context.DeadlineExceeded
+	})
+	resume := &dialogResume{Account: "fixture", Folder: 1, ID: 7, Date: 100, Peer: dialogMetadata{"user", 42}}
+	result := scanDialogMetadata(context.Background(), api, peers.Options{}.Build(api), 1, "fixture", resume)
+	if result.Status != "partial" || result.Reason != "cursor_not_advanced" || result.Next != "" {
+		t.Fatalf("unchanged resume: %+v", result)
+	}
+}
+
+func TestDialogMetadataWrongFolderIsNeverComplete(t *testing.T) {
+	dialog := &tg.Dialog{Peer: &tg.PeerUser{UserID: 42}}
+	dialog.SetFolderID(1)
+	api := newFuncAPI(t, func(bin.Encoder) (bin.Encoder, error) {
+		return &tg.MessagesDialogs{Dialogs: []tg.DialogClass{dialog}}, nil
+	})
+	result, err := fetchDialogMetadataPage(context.Background(), api, 0, 10, nil)
+	if err != nil || result.End || result.Unsupported != 1 || result.Partial != "unsupported_dialog" {
+		t.Fatalf("wrong folder: %+v, %v", result, err)
 	}
 }
 
@@ -68,7 +109,7 @@ func TestDialogMetadataScanRejectsCursorCycle(t *testing.T) {
 			Messages: []tg.MessageClass{&tg.Message{PeerID: target, ID: id, Date: 100}},
 		}, nil
 	})
-	result := scanDialogMetadata(context.Background(), api, 1, "fixture", nil)
+	result := scanDialogMetadata(context.Background(), api, peers.Options{}.Build(api), 1, "fixture", nil)
 	if result.Status != "partial" || result.Reason != "cursor_not_advanced" || len(result.Dialogs) != 1 {
 		t.Fatalf("cycled scan: %+v", result)
 	}
@@ -85,7 +126,7 @@ func TestDialogMetadataScanContinuesPastTwentyPages(t *testing.T) {
 			t.Fatalf("unexpected request at page %d: %+v", requests, req)
 		}
 		if requests == 24 {
-			return &tg.MessagesDialogsSlice{}, nil
+			return &tg.MessagesDialogs{}, nil
 		}
 		requests++
 		p := &tg.PeerUser{UserID: int64(requests)}
@@ -94,7 +135,7 @@ func TestDialogMetadataScanContinuesPastTwentyPages(t *testing.T) {
 			Messages: []tg.MessageClass{&tg.Message{PeerID: p, ID: requests, Date: 100}},
 		}, nil
 	})
-	result := scanDialogMetadata(context.Background(), api, 1, "fixture", nil)
+	result := scanDialogMetadata(context.Background(), api, peers.Options{}.Build(api), 1, "fixture", nil)
 	if result.Status != "complete" || len(result.Dialogs) != 24 {
 		t.Fatalf("long scan: %+v", result)
 	}
@@ -128,9 +169,74 @@ func TestDialogMetadataScanArchiveMarkerAndPinned(t *testing.T) {
 			return nil, nil
 		}
 	})
-	result := scanDialogMetadata(context.Background(), api, 0, "fixture", nil)
+	result := scanDialogMetadata(context.Background(), api, peers.Options{}.Build(api), 0, "fixture", nil)
 	if result.Status != "complete" || result.Unsupported != 0 || len(result.Dialogs) != 3 {
 		t.Fatalf("ordinary scan: %+v", result)
+	}
+}
+
+func TestDialogMetadataScanOrdinaryAndArchiveAtReceiptScale(t *testing.T) {
+	for _, scope := range []struct {
+		folder, count, pageSize int
+	}{
+		{0, 345, 100},
+		{1, 22, 11},
+	} {
+		pages := 0
+		api := newFuncAPI(t, func(request bin.Encoder) (bin.Encoder, error) {
+			switch req := request.(type) {
+			case *tg.MessagesGetPinnedDialogsRequest:
+				if req.FolderID != scope.folder {
+					t.Fatalf("pinned request in folder %d", req.FolderID)
+				}
+				return &tg.MessagesPeerDialogs{}, nil
+			case *tg.MessagesGetDialogsRequest:
+				folder, present := req.GetFolderID()
+				if !present || folder != scope.folder || !req.ExcludePinned || req.OffsetID != pages*scope.pageSize {
+					t.Fatalf("invalid folder continuation: %+v", req)
+				}
+				pages++
+				var rows []tg.DialogClass
+				var messages []tg.MessageClass
+				var chats []tg.ChatClass
+				for id := req.OffsetID + 1; id <= min(scope.count, req.OffsetID+scope.pageSize); id++ {
+					key := &tg.PeerChannel{ChannelID: int64(id)}
+					d := &tg.Dialog{Peer: key, TopMessage: id}
+					d.SetFolderID(folder)
+					rows = append(rows, d)
+					channel := &tg.Channel{ID: int64(id), Photo: &tg.ChatPhotoEmpty{}}
+					channel.SetAccessHash(int64(id + 1000))
+					chats = append(chats, channel)
+					messages = append(messages, &tg.Message{PeerID: key, ID: id, Date: 100})
+				}
+				if pages*scope.pageSize >= scope.count {
+					return &tg.MessagesDialogs{Dialogs: rows, Messages: messages, Chats: chats}, nil
+				}
+				return &tg.MessagesDialogsSlice{Count: scope.count, Dialogs: rows, Messages: messages, Chats: chats}, nil
+			default:
+				t.Fatalf("unexpected request: %T", request)
+				return nil, nil
+			}
+		})
+		a := &app{configPath: filepath.Join(t.TempDir(), "config.yaml"), active: &accountState{
+			label: "fixture",
+			acc:   Account{AppID: 12345},
+		}}
+		result := a.readDialogMetadata(context.Background(), api, scope.folder, "fixture", nil)
+		if result.Status != "complete" || result.Proof != dialogMetadataProof ||
+			len(result.Dialogs) != scope.count || pages < 2 {
+			t.Fatalf("folder %d: status=%q reason=%q seen=%d requests=%d",
+				scope.folder, result.Status, result.Reason, len(result.Dialogs), pages)
+		}
+		m, err := a.manager(api)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for id := 1; id <= scope.count; id++ {
+			if kind, found := m.store.Kind(int64(id)); !found || kind != "channel" {
+				t.Fatalf("missing cached channel %d in folder %d", id, scope.folder)
+			}
+		}
 	}
 }
 
@@ -159,7 +265,7 @@ func TestDialogMetadataScanResumesAfterTimeBudget(t *testing.T) {
 		}
 		return &tg.MessagesDialogs{Dialogs: []tg.DialogClass{&tg.Dialog{Peer: later}}}, nil
 	})
-	one := scanDialogMetadata(context.Background(), api, 1, "fixture", nil)
+	one := scanDialogMetadata(context.Background(), api, peers.Options{}.Build(api), 1, "fixture", nil)
 	if one.Reason != "time_budget" || one.Next == "" || len(one.Dialogs) != 1 {
 		t.Fatalf("first scan: %+v", one)
 	}
@@ -174,7 +280,7 @@ func TestDialogMetadataScanResumesAfterTimeBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	phase++
-	two := scanDialogMetadata(context.Background(), api, 1, "fixture", state)
+	two := scanDialogMetadata(context.Background(), api, peers.Options{}.Build(api), 1, "fixture", state)
 	if pins != 1 || two.Status != "complete" || two.Next != "" || len(two.Dialogs) != 1 || two.Dialogs[0].ID != 43 {
 		t.Fatalf("second scan: %+v, pinned requests: %d", two, pins)
 	}
